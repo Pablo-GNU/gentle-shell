@@ -651,7 +651,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 			"connect-src 'none'",
 			"base-uri 'none'",
 			"form-action 'none'",
-			`frame-ancestors http://${HOST}:${port} http://localhost:${port}`,
+			`frame-ancestors 'self' http://${HOST}:${port} http://localhost:${port}`,
 		].join("; ");
 	}
 

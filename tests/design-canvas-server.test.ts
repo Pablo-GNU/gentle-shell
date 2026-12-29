@@ -1333,7 +1333,7 @@ test("events stream a change when handoffs.json is written", async (t) => {
 	await events.waitFor(/event: change\ndata: \{"slug":"alpha","file":"handoffs\.json"\}\n\n/);
 });
 
-test("the canvas CSP frames only loopback previews, and the artboard CSP is unchanged", async (t) => {
+test("the canvas CSP frames only loopback previews, and the artboard allows same-origin and loopback ancestors", async (t) => {
 	const { port, base } = await start(t);
 	assert.equal(String((await rawRequest(port, base)).headers["content-security-policy"]), [
 		"default-src 'none'",
@@ -1353,7 +1353,7 @@ test("the canvas CSP frames only loopback previews, and the artboard CSP is unch
 		"connect-src 'none'",
 		"base-uri 'none'",
 		"form-action 'none'",
-		`frame-ancestors http://127.0.0.1:${port} http://localhost:${port}`,
+		`frame-ancestors 'self' http://127.0.0.1:${port} http://localhost:${port}`,
 	].join("; "));
 });
 
