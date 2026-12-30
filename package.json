@@ -82,7 +82,7 @@
 	},
 	"dependencies": {
 		"@heyhuynhgiabuu/pi-pretty": "0.6.27",
-		"parse5": "^8.1.1"
+		"parse5": "8.1.1"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": ">=1.2.0",
