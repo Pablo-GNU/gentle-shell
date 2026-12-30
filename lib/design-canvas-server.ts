@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { extname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DESIGN_CANVAS_ASSETS } from "./design-canvas-assets.ts";
+import { embedArtboardAssets } from "./design-artboard-assets.ts";
 import { DESIGN_COMMENTS_FILE, DESIGN_COMMENT_LIMITS, DESIGN_SCREENSHOT_TYPES, DesignCommentsError, MAX_DESIGN_SCREENSHOT_BYTES, createDesignCommentStore, describeViewport, isDesignCommentId, truncateUtf16, viewportProblem, type DesignViewport, type StoredDesignComment } from "./design-comments.ts";
 import { DESIGN_FEATURE_PATH, DesignHandoffsError, createDesignHandoffStore, sendDesignHandoff, type DesignHandoffDelivery } from "./design-handoffs.ts";
 import { readSystemTokens } from "./design-system-tokens.ts";
@@ -551,6 +552,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 	}
 	const base = `/${token}/`;
 	const template = await readFile(join(ASSET_DIR, "index.html"), "utf8");
+	const inspector = await readFile(join(ASSET_DIR, "inspector.js"), "utf8");
 
 	let port = 0;
 	let origin = "";
@@ -660,7 +662,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 		if (!type) throw new HttpError(404, "not-found");
 		const target = await resolveInside(slug, segments);
 		if (!target || FILE_TYPES[extname(target).toLowerCase()] !== type) throw new HttpError(404, "not-found");
-		return serveResolved(req, res, target, type);
+		return serveResolved(req, res, target, type, { slug, file: segments.join("/") });
 	}
 
 	async function serveSystem(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -670,7 +672,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 	}
 
 	/** Serves a real path already contained by the caller, as an artboard resource. */
-	async function serveResolved(req: IncomingMessage, res: ServerResponse, target: string, type: string): Promise<void> {
+	async function serveResolved(req: IncomingMessage, res: ServerResponse, target: string, type: string, design?: { slug: string; file: string }): Promise<void> {
 		// Read the already-resolved real path so a swapped link cannot redirect the read.
 		const handle = await open(target, "r").catch((error: unknown) => { if (isMissing(error)) throw new HttpError(404, "not-found"); throw error; });
 		let content: Buffer;
@@ -682,9 +684,52 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 		} finally {
 			await handle.close();
 		}
-		const body = type.startsWith("text/html")
-			? injectInspector(content.toString("utf8"), base)
-			: content;
+		let body: string | Buffer = content;
+		if (type.startsWith("text/html")) {
+			const html = content.toString("utf8");
+			if (req.headers["sec-fetch-dest"] === "iframe") {
+				const tag = `<script>${inspector}</script>`;
+				const budget = LIMITS.fileBytes - Buffer.byteLength(html) - Buffer.byteLength(tag);
+				let reads = 0, readBudget = LIMITS.fileBytes;
+				const cache = new Map<string, { data: Buffer; type: string } | undefined>();
+				if (/<\/script[\s/>]/i.test(inspector)) throw new HttpError(413, "file-too-large");
+				body = budget < 0 ? injectInspector(html, base) : await embedArtboardAssets(html, design?.file ?? "system.html", async (file, kind, maxBytes) => {
+					const key = `${kind}:${file}`;
+					const cached = cache.get(key);
+					if (cached) return cached.data.length <= maxBytes ? cached : undefined;
+					const failedKey = `${key}:${maxBytes}`;
+					if (cache.has(failedKey)) return undefined;
+					if (!design || ++reads > 128) return undefined;
+					const asset = await (async () => {
+						const extension = extname(file).toLowerCase();
+						const assetType = FILE_TYPES[extension];
+						if (!assetType || (kind === "css" ? extension !== ".css" : !assetType.startsWith("image/"))) return undefined;
+						const path = resolveDesignFileSync(designRoot, design.slug, file.split("/"));
+						if (!path || FILE_TYPES[extname(path).toLowerCase()] !== assetType) return undefined;
+						const handle = await open(path, "r").catch((error: unknown) => { if (isMissing(error)) return undefined; throw error; });
+						if (!handle) return undefined;
+						try {
+							const info = await handle.stat();
+							if (!info.isFile() || info.size > readBudget || info.size > maxBytes) return undefined;
+							readBudget -= info.size;
+							const buffer = Buffer.alloc(info.size + 1);
+							let used = 0;
+							while (used < buffer.length) {
+								const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used);
+								if (!bytesRead) break;
+								used += bytesRead;
+							}
+							if (used > info.size) throw new HttpError(413, "file-too-large");
+							const data = buffer.subarray(0, used);
+							return { data, type: assetType };
+						} finally { await handle.close(); }
+					})().catch(() => undefined);
+					cache.set(asset ? key : failedKey, asset);
+					return asset;
+				}, tag, budget, inspectorTag(base));
+				if (Buffer.byteLength(body) > LIMITS.fileBytes) body = injectInspector(html, base);
+			} else body = injectInspector(html, base);
+		}
 		raw(res, body, { "Content-Type": type, "Content-Security-Policy": artboardCsp(String(req.headers.host)) });
 	}
 

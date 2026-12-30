@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -266,6 +268,345 @@ test("artboard HTML is served sandboxed with the inspector injected once", async
 	assert.match(String(css.headers["content-type"]), /^text\/css/);
 	assert.equal((await rawRequest(port, `${base}files/alpha/logo.svg`)).headers["content-type"], "image/svg+xml");
 	assert.match(String((await rawRequest(port, `${base}files/alpha/design.json`)).headers["content-type"]), /^application\/json/);
+});
+
+test("frame responses embed local resources without changing the download representation", async (t) => {
+	const { port, base, root } = await start(t);
+	mkdirSync(join(root, "alpha", "sub", "styles"));
+	writeFileSync(join(root, "alpha", "sub", "image.svg"), "<svg>image</svg>");
+	writeFileSync(join(root, "alpha", "sub", "styles", "probe.css"), "p{background:url('../image.svg')}");
+	const original = `<html><head><link rel="stylesheet" href="styles/probe.css"></head><body><img src="image.svg"><script>const text = '<img src="image.svg">';</script></body></html>`;
+	writeFileSync(join(root, "alpha", "sub", "board.html"), original);
+	const path = `${base}files/alpha/sub/board.html`;
+	const frame = await rawRequest(port, path, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(frame.status, 200);
+	assert.ok(frame.body.includes("<style>p{background:url('data:image/svg+xml;base64,"));
+	assert.ok(frame.body.includes('<img src="data:image/svg+xml;base64,'));
+	assert.ok(frame.body.includes(`<script>const text = '<img src="image.svg">';</script>`));
+	assert.ok(!frame.body.includes(`src="${base}assets/inspector.js"`));
+	assert.ok(frame.body.includes(readFileSync(join(ASSET_DIR, "inspector.js"), "utf8")));
+	const download = await rawRequest(port, path);
+	assert.equal(download.body, original.replace("</body>", `<script src="${base}assets/inspector.js"></script></body>`));
+});
+
+test("frame embedding respects asset boundaries and preserves unrelated text", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "secret.txt"), "not-an-image");
+	symlinkSync(join(root, "beta", "01-a.html"), join(root, "alpha", "outside.svg"));
+	const original = `<style>/* url(logo.svg) */ p{background:url(logo.svg)} .x{content:'url(logo.svg)'}</style><p style="background:url(logo.svg)">url(logo.svg)</p><img src="data:image/png;base64,AAAA"><img src="https://example.test/a.svg"><img src="outside.svg"><img src="secret.txt"><img src="../beta/01-a.html"><div title=' src="logo.svg" '>text</div><textarea><img src="logo.svg"></textarea><script>const text = '</body>';</script>`;
+	writeFileSync(join(root, "alpha", "resources.html"), original);
+	const response = await rawRequest(port, `${base}files/alpha/resources.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(response.status, 200);
+	const uri = `data:image/svg+xml;base64,${Buffer.from("<svg></svg>").toString("base64")}`;
+	assert.ok(response.body.includes(`p{background:url('${uri}')}`));
+	assert.ok(response.body.includes(`style="background:url('${uri}')"`));
+	for (const unchanged of ["/* url(logo.svg) */", "content:'url(logo.svg)'", '<img src="data:image/png;base64,AAAA">', '<img src="https://example.test/a.svg">', '<img src="outside.svg">', '<img src="secret.txt">', '<img src="../beta/01-a.html">', `<div title=' src="logo.svg" '>text</div>`, `<textarea><img src="logo.svg"></textarea>`, `<script>const text = '</body>';</script>`]) assert.ok(response.body.includes(unchanged), unchanged);
+	assert.match(String(response.headers["content-security-policy"]), /^sandbox allow-scripts;/);
+});
+
+test("frame stylesheets preserve media and keep links when relative resources cannot be embedded", async (t) => {
+	const { port, base, root } = await start(t);
+	mkdirSync(join(root, "alpha", "styles"));
+	writeFileSync(join(root, "alpha", "styles", "ok.css"), "p{background:url('../logo.svg')}");
+	writeFileSync(join(root, "alpha", "styles", "missing.css"), "p{background:url('logo.svg')}");
+	writeFileSync(join(root, "alpha", "styles", "import.css"), '@import "other.css";');
+	const outside = scratch(t, "canvas-outside-image-");
+	writeFileSync(join(outside, "secret.svg"), "<svg>SECRET</svg>");
+	symlinkSync(join(outside, "secret.svg"), join(root, "alpha", "outside-image.svg"));
+	const original = `<link rel="stylesheet" media="screen and (min-width: 20px)" href="styles/ok.css"><link rel="stylesheet" href="styles/missing.css"><link rel="stylesheet" href="styles/import.css"><img src="outside-image.svg"><p style="content:'$&amp;';background:url(logo.svg)">x</p>`;
+	writeFileSync(join(root, "alpha", "media.html"), original);
+	const frame = await rawRequest(port, `${base}files/alpha/media.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(frame.status, 200);
+	assert.ok(frame.body.includes('<style media="screen and (min-width: 20px)">p{background:url(\'data:image/svg+xml;base64,'));
+	assert.ok(frame.body.includes('<link rel="stylesheet" href="styles/missing.css">'));
+	assert.ok(frame.body.includes('<link rel="stylesheet" href="styles/import.css">'));
+	assert.ok(frame.body.includes('<img src="outside-image.svg">'));
+	assert.ok(frame.body.includes("content:'$&amp;';background:url('data:image/svg+xml;base64,"));
+	assert.ok(!frame.body.includes(Buffer.from("<svg>SECRET</svg>").toString("base64")));
+});
+
+test("frame scanning preserves raw text, unchanged style values and malformed quoted tags", async (t) => {
+	const { port, base, root } = await start(t);
+	const raw = `<script/>const sample = '<img src="logo.svg">';</script><img src="logo.svg"><p style="content:'$&amp;'"></p>`;
+	writeFileSync(join(root, "alpha", "raw.html"), raw);
+	const frame = await rawRequest(port, `${base}files/alpha/raw.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(frame.status, 200);
+	assert.ok(frame.body.includes(`<script/>const sample = '<img src="logo.svg">';</script>`));
+	assert.ok(frame.body.includes('<img src="data:image/svg+xml;base64,'));
+	assert.ok(frame.body.includes(`<p style="content:'$&amp;'"></p>`));
+	const malformed = `<div title="${'<img src=logo.svg>'.repeat(20000)}`;
+	writeFileSync(join(root, "alpha", "malformed.html"), malformed);
+	const bad = await rawRequest(port, `${base}files/alpha/malformed.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(bad.status, 200);
+	assert.ok(bad.body.startsWith(malformed));
+});
+
+test("frame preserves noscript and stylesheet bases, and removes linked CSS BOM", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "bom.css"), '\ufeff@charset "UTF-8"; p{color:red}');
+	writeFileSync(join(root, "alpha", "set.css"), 'p{background:image-set("logo.svg" 1x)}');
+	writeFileSync(join(root, "alpha", "webset.css"), 'p{background:-webkit-image-set("logo.svg" 1x)}');
+	writeFileSync(join(root, "alpha", "break.css"), 'p:after{content:"</noscript><img src=logo.svg>"}');
+	const raw = '<noscript><link rel="stylesheet" href="break.css"></noscript><link rel="stylesheet" href="bom.css"><link rel="stylesheet" href="set.css"><link rel="stylesheet" href="webset.css"><img src="missing.svg">';
+	writeFileSync(join(root, "alpha", "edge.html"), raw);
+	const result = await rawRequest(port, `${base}files/alpha/edge.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	for (const part of ['<noscript><link rel="stylesheet" href="break.css"></noscript>', '<style>@charset "UTF-8"; p{color:red}</style>', '<link rel="stylesheet" href="set.css">', '<link rel="stylesheet" href="webset.css">', '<img src="missing.svg">']) assert.ok(result.body.includes(part), part);
+});
+
+test("frame keeps raw contexts and refuses linked CSS containing raw closing tokens", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "hazard.css"), '/* </style><img src="logo.svg"> */ p{color:red}');
+	const link = '<link rel="stylesheet" href="hazard.css">';
+	const safeLink = '<link rel="stylesheet" href="styles.css">';
+	const normal = `<noscript>${link}${safeLink}</noscript>`;
+	const slash = `<noscript/class=x>${link}${safeLink}</noscript>`;
+	const original = `${normal}${slash}${link}`;
+	writeFileSync(join(root, "alpha", "raw-context.html"), original);
+	const result = await rawRequest(port, `${base}files/alpha/raw-context.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes(original));
+	assert.ok(!result.body.includes('data:image/svg+xml;base64,'));
+});
+
+test("frame inlines text/css links while preserving protected or non-CSS links", async (t) => {
+	const { port, base, root } = await start(t);
+	const protectedLink = '<link rel="stylesheet" type="text/css" href="styles.css" integrity="sha256-test">';
+	const other = '<link rel="stylesheet" type="text/plain" href="styles.css">';
+	writeFileSync(join(root, "alpha", "typed.html"), `<link rel="stylesheet" type="text/css" href="styles.css">${protectedLink}${other}`);
+	const result = await rawRequest(port, `${base}files/alpha/typed.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes('<style>h1{color:red}</style>'));
+	assert.ok(result.body.includes(protectedLink));
+	assert.ok(result.body.includes(other));
+});
+
+test("optional asset I/O errors leave the frame available", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "unreadable.svg"), "<svg/>");
+	writeFileSync(join(root, "alpha", "io.html"), '<img src="unreadable.svg">');
+	const original = fsPromises.open;
+	let phase = "open", closed = false;
+	const replacement = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+		if (!String(args[0]).endsWith("unreadable.svg")) return original(...args);
+		if (phase === "open") throw Object.assign(new Error("unavailable"), { code: "EIO" });
+		const handle = await original(...args);
+		return new Proxy(handle, { get(target, key) {
+			if (key === "stat") return async () => {
+				if (phase === "stat") throw new Error("stat failed");
+				const info = await target.stat();
+				if (phase === "growth") info.size = 0;
+				return info;
+			};
+			if (key === "read" && phase === "read") return async () => { throw new Error("read failed"); };
+			if (key === "close") return async () => { await target.close(); closed = true; if (phase === "close") throw new Error("close failed"); };
+			const value = Reflect.get(target, key, target); return typeof value === "function" ? value.bind(target) : value;
+		} });
+	});
+	syncBuiltinESMExports();
+	try {
+		for (phase of ["open", "stat", "read", "growth", "close"]) {
+			closed = false;
+			const result = await rawRequest(port, `${base}files/alpha/io.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+			assert.equal(result.status, 200, phase);
+			assert.ok(result.body.includes('<img src="unreadable.svg">'), phase);
+			assert.equal(closed, phase !== "open", phase);
+		}
+	} finally { replacement.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("near-limit frames embed when they fit and fall back when the inspector would exceed the cap", async (t) => {
+	const { port, base, root } = await start(t);
+	const limit = 32 * 1024 * 1024;
+	const inspector = readFileSync(join(ASSET_DIR, "inspector.js"), "utf8");
+	const tag = `<script>${inspector}</script>`;
+	for (const size of [limit - Buffer.byteLength(tag) - 64, limit]) {
+		const html = "x".repeat(size);
+		writeFileSync(join(root, "alpha", "large.html"), html);
+		const result = await rawRequest(port, `${base}files/alpha/large.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+		assert.equal(result.status, 200);
+		assert.ok(result.body.startsWith(html));
+		assert.ok(result.body.endsWith(size === limit ? `<script src="${base}assets/inspector.js"></script>` : tag));
+	}
+});
+
+test("foreign SVG and MathML remain untouched, including nested and self-closing elements", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "foreign.css"), '/* <img src="logo.svg"> */ p{color:red}');
+	const link = '<link rel="stylesheet" href="styles.css">';
+	const foreign = `<svg><g/><g><svg>${link}</svg>${link}</g></svg><math><mrow/>${link}</math>`;
+	writeFileSync(join(root, "alpha", "foreign.html"), `${foreign}<link rel="stylesheet" href="foreign.css">${link}`);
+	const result = await rawRequest(port, `${base}files/alpha/foreign.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes(foreign));
+	assert.ok(result.body.includes('<style>/* <img src="logo.svg"> */ p{color:red}</style>'));
+	assert.ok(result.body.includes('<style>h1{color:red}</style>'));
+});
+
+test("CSS encodings, quoted spaces and HTML quote entities render local assets", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "my icon.svg"), "<svg/>");
+	for (const [name, data] of [["le", Buffer.concat([Buffer.from([255, 254]), Buffer.from('p{color:red}', "utf16le")])], ["be", Buffer.from([254, 255, 0, 112, 0, 123, 0, 125])]] as const) writeFileSync(join(root, "alpha", `${name}.css`), data);
+	const html = `<img src="my icon.svg"><link rel="stylesheet" href="le.css"><link rel="stylesheet" href="be.css"><p style="background:url(&quot;my icon.svg&quot;);color:red"></p><p style='background:url(&#34;my icon.svg&#x22;)'></p><p style="content:'&copy;';background:url(logo.svg)"></p>`;
+	writeFileSync(join(root, "alpha", "encoding.html"), html);
+	const result = await rawRequest(port, `${base}files/alpha/encoding.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes('<style>p{color:red}</style>'));
+	assert.ok(result.body.includes('<style>p{}</style>'));
+	assert.ok(result.body.includes('<img src="data:image/svg+xml;base64,PHN2Zy8+">'));
+	assert.equal(result.body.split('data:image/svg+xml;base64,PHN2Zy8+').length - 1, 3);
+	assert.ok(result.body.includes(`style='background:url(&#39;data:image/svg+xml;base64,`));
+	assert.ok(result.body.includes(`style="content:'©';background:url('data:image/svg+xml;base64,`));
+});
+
+test("parser uses HTML integration points and decoded asset attributes", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "my&icon.svg"), "<svg/>");
+	const original = '<svg id=x/><foreignObject><img src="my&amp;icon.svg"></foreignObject></svg><noscript/class=x><img src="logo.svg"></noscript><img src="logo.svg">';
+	writeFileSync(join(root, "alpha", "parser.html"), original);
+	const result = await rawRequest(port, `${base}files/alpha/parser.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes('<svg id=x/><foreignObject><img src="data:image/svg+xml;base64,PHN2Zy8+">'));
+	assert.ok(result.body.includes('<noscript/class=x><img src="logo.svg"></noscript>'));
+	assert.ok(result.body.includes('<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">'));
+});
+
+test("oversized rejected image does not consume later image read budget", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "rejected.png"), Buffer.alloc(26 * 1024 * 1024));
+	writeFileSync(join(root, "alpha", "accepted.png"), Buffer.alloc(7 * 1024 * 1024));
+	writeFileSync(join(root, "alpha", "admission.html"), '<img src="rejected.png"><img src="accepted.png">');
+	const result = await rawRequest(port, `${base}files/alpha/admission.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes('<img src="rejected.png">'));
+	assert.ok(result.body.includes('<img src="data:image/png;base64,'));
+	assert.ok(Buffer.byteLength(result.body) <= 32 * 1024 * 1024);
+});
+
+test("URL references normalize browser whitespace before containment and decoding", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", " logo.svg"), "<svg>space</svg>");
+	const html = '<img src="logo.svg"><img src="&#10;logo.svg"><img src=" logo.svg "><img src="%20logo.svg"><img src="&#10;lo&#9;go.svg"><img src=" &#10;../beta/01-a.html "><link rel="stylesheet" href="&#10; styles.css "><p style="background:url(&quot; logo.svg &quot;)"></p>';
+	writeFileSync(join(root, "alpha", "urls.html"), html);
+	const result = await rawRequest(port, `${base}files/alpha/urls.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	const images = [...result.body.matchAll(/<img src="data:image\/svg\+xml;base64,([^"]+)">/g)].map((match) => Buffer.from(match[1], "base64"));
+	assert.deepEqual(images, ["<svg></svg>", "<svg></svg>", "<svg></svg>", "<svg>space</svg>", "<svg></svg>"].map((value) => Buffer.from(value)));
+	assert.ok(result.body.includes('<style>h1{color:red}</style>'));
+	assert.ok(result.body.includes(Buffer.from('<svg>space</svg>').toString('base64')));
+	assert.ok(result.body.includes('<img src=" &#10;../beta/01-a.html ">'));
+});
+
+test("meta CSP retains external inspector only when inline scripts are restricted", async (t) => {
+	const { port, base, root } = await start(t);
+	for (const [policy, external] of [["default-src 'self'", true], ["script-src 'unsafe-inline'; script-src-elem 'self'", true], ["style-src 'self'", false], ["script-src 'unsafe-inline'", false], ["script-src 'unsafe-inline' 'nonce-abc'", true], ["default-src 'none'; script-src-elem 'unsafe-inline'", false], ["script-src 'self' 'unsafe-inline' , script-src 'self'", true], ["script-src 'self' 'unsafe-inline', script-src 'self' 'unsafe-inline'", false]] as const) {
+		const html = `<html><head><meta http-equiv="Content-Security-Policy" content="${policy}"></head><body><img src="logo.svg"></body></html>`;
+		writeFileSync(join(root, "alpha", "csp.html"), html);
+		const path = `${base}files/alpha/csp.html`;
+		const frame = await rawRequest(port, path, { headers: { "Sec-Fetch-Dest": "iframe" } });
+		assert.equal(frame.status, 200);
+		assert.ok(frame.body.includes(`<meta http-equiv="Content-Security-Policy" content="${policy}">`));
+		assert.equal(frame.body.includes('<img src="logo.svg">'), policy.includes("default-src"));
+		assert.equal(frame.body.includes('src="data:image/svg+xml;base64,'), !policy.includes("default-src"));
+		assert.equal(frame.body.includes(`<script src="${base}assets/inspector.js"></script>`), external);
+		assert.equal(frame.body.includes(readFileSync(join(ASSET_DIR, "inspector.js"), "utf8")), !external);
+		const download = await rawRequest(port, path);
+		assert.equal(download.body, html.replace('</body>', `<script src="${base}assets/inspector.js"></script></body>`));
+		assert.equal(frame.headers["content-security-policy"], download.headers["content-security-policy"]);
+	}
+});
+
+test("meta CSP preserves resource authorization and style hashes", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "css.css"), 'p{background:url(logo.svg)}');
+	const link = '<link rel="stylesheet" href="css.css">';
+	const style = '<style>p{background:url(logo.svg)}</style>';
+	const attribute = '<p style="background:url(logo.svg)">x</p>';
+	const image = '<img src="logo.svg">';
+	for (const [policy, keepLink, keepStyle, keepAttr, keepImage] of [
+		["style-src 'self'", true, true, true, false],
+		["style-src-elem 'unsafe-inline'", true, true, false, false],
+		["style-src-attr 'unsafe-hashes' 'sha256-abc'", false, false, true, false],
+		["img-src 'self'", true, true, true, true],
+		["img-src data:", true, true, true, true],
+		["default-src 'none'", true, true, true, true],
+		["script-src 'self'", false, false, false, false],
+	] as const) {
+		const html = `<html><head><meta http-equiv="Content-Security-Policy" content="${policy}">${link}${style}</head><body>${attribute}${image}</body></html>`;
+		writeFileSync(join(root, "alpha", "policy.html"), html);
+		const path = `${base}files/alpha/policy.html`;
+		const frame = await rawRequest(port, path, { headers: { "Sec-Fetch-Dest": "iframe" } });
+		assert.equal(frame.status, 200, policy);
+		for (const [part, keep] of [[link, keepLink], [style, keepStyle], [attribute, keepAttr], [image, keepImage]] as const) assert.equal(frame.body.includes(part), keep, `${policy}: ${part}`);
+		assert.ok(frame.body.includes(`<meta http-equiv="Content-Security-Policy" content="${policy}">`));
+		const download = await rawRequest(port, path);
+		assert.equal(download.body, html.replace('</body>', `<script src="${base}assets/inspector.js"></script></body>`));
+		assert.equal(frame.headers["content-security-policy"], download.headers["content-security-policy"]);
+	}
+});
+
+test("failed stylesheet transformations consume work without repeating identical failures", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "work.png"), Buffer.alloc(10 * 1024 * 1024));
+	for (const name of ["a", "b", "c"]) writeFileSync(join(root, "alpha", `${name}.css`), 'p{background:url(work.png),url(missing.png)}');
+	const link = (name: string) => `<link rel="stylesheet" href="${name}.css">`;
+	for (const [html, embeds] of [[link("a").repeat(3) + '<img src="work.png">', true], [["a", "b", "c"].map(link).join("") + '<img src="work.png">', false]] as const) {
+		writeFileSync(join(root, "alpha", "work.html"), html);
+		const result = await rawRequest(port, `${base}files/alpha/work.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+		assert.equal(result.status, 200);
+		assert.equal(result.body.includes('<img src="data:image/png;base64,'), embeds);
+		assert.equal((result.body.match(/<link rel="stylesheet"/g) ?? []).length, 3);
+	}
+	for (const name of ["d", "e"]) writeFileSync(join(root, "alpha", `${name}.css`), '</style>' + 'x'.repeat(12 * 1024 * 1024));
+	writeFileSync(join(root, "alpha", "decode.png"), Buffer.alloc(7 * 1024 * 1024));
+	writeFileSync(join(root, "alpha", "work.html"), link("d") + link("e") + '<img src="decode.png">');
+	const decoded = await rawRequest(port, `${base}files/alpha/work.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(decoded.status, 200);
+	assert.ok(decoded.body.includes('<img src="decode.png">'));
+});
+
+test("asset output budget uses actual encoded size and charges repeated copies", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "big.png"), Buffer.alloc(20 * 1024 * 1024));
+	writeFileSync(join(root, "alpha", "big.html"), '<img src="big.png">');
+	let result = await rawRequest(port, `${base}files/alpha/big.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes('src="data:image/png;base64,'));
+	assert.ok(Buffer.byteLength(result.body) <= 32 * 1024 * 1024);
+	writeFileSync(join(root, "alpha", "big.html"), '<img src="big.png">'.repeat(2));
+	result = await rawRequest(port, `${base}files/alpha/big.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal((result.body.match(/data:image\/png;base64,/g) ?? []).length, 1);
+	assert.ok(result.body.includes('<img src="big.png">'));
+});
+
+test("abandoned stylesheets return their output budget", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "first.png"), Buffer.alloc(12 * 1024 * 1024));
+	writeFileSync(join(root, "alpha", "second.png"), Buffer.alloc(5 * 1024 * 1024));
+	writeFileSync(join(root, "alpha", "abandoned.css"), 'p{background:url(first.png),url(missing.png)}');
+	writeFileSync(join(root, "alpha", "rollback.html"), '<link rel="stylesheet" href="abandoned.css"><img src="second.png">');
+	const result = await rawRequest(port, `${base}files/alpha/rollback.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes('<link rel="stylesheet" href="abandoned.css">'));
+	assert.ok(result.body.includes('src="data:image/png;base64,'));
+});
+
+test("frame asset reads are bounded and the system frame has an inline inspector", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "many.html"), '<img src="logo.svg">'.repeat(129));
+	const many = await rawRequest(port, `${base}files/alpha/many.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(many.status, 200);
+	assert.equal((many.body.match(/data:image\/svg\+xml;base64,/g) ?? []).length, 129);
+	for (let i = 0; i < 129; i++) writeFileSync(join(root, "alpha", `icon-${i}.svg`), "<svg/>");
+	writeFileSync(join(root, "alpha", "distinct.html"), Array.from({ length: 129 }, (_, i) => `<img src="icon-${i}.svg">`).join(""));
+	const distinct = await rawRequest(port, `${base}files/alpha/distinct.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal((distinct.body.match(/data:image\/svg\+xml;base64,/g) ?? []).length, 128);
+	assert.ok(distinct.body.includes('<img src="icon-128.svg">'));
+	writeFileSync(join(root, "system.html"), '<body><script>const text = "</body>";</script></body>');
+	const system = await rawRequest(port, `${base}system.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(system.status, 200);
+	assert.ok(system.body.includes('<script>const text = "</body>";</script>'));
+	assert.ok(system.body.includes(readFileSync(join(ASSET_DIR, "inspector.js"), "utf8")));
 });
 
 test("traversal, symlink escape, directories and disallowed extensions are 404", async (t) => {
