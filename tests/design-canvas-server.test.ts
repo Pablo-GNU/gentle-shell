@@ -401,6 +401,21 @@ test("frame inlines text/css links while preserving protected or non-CSS links",
 	assert.ok(result.body.includes(other));
 });
 
+test("frame preserves safe stylesheet attributes and refuses unsafe attributes", async (t) => {
+	const { port, base, root } = await start(t);
+	const safe = `<link ID='theme&amp;main' class="night &quot;wide&quot;" data-label='a &quot;b&quot; &amp; c' data-empty media='screen and (min-width: 20px)' rel="stylesheet" href="styles.css">`;
+	const unsafe = [
+		'<link id="theme" rel="stylesheet" href="styles.css" integrity="sha256-test">',
+		'<link class="theme" rel="stylesheet" href="styles.css" onload="alert(1)">',
+		'<link data-name="theme" rel="stylesheet" href="styles.css" disabled>',
+	];
+	writeFileSync(join(root, "alpha", "attributes.html"), safe + unsafe.join(""));
+	const result = await rawRequest(port, `${base}files/alpha/attributes.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes(`<style ID='theme&amp;main' class="night &quot;wide&quot;" data-label='a &quot;b&quot; &amp; c' data-empty media='screen and (min-width: 20px)'>h1{color:red}</style>`));
+	for (const link of unsafe) assert.ok(result.body.includes(link), link);
+});
+
 test("optional asset I/O errors leave the frame available", async (t) => {
 	const { port, base, root } = await start(t);
 	writeFileSync(join(root, "alpha", "unreadable.svg"), "<svg/>");

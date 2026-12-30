@@ -160,8 +160,10 @@ export async function embedArtboardAssets(
 			if (source !== rewritten) edits.push({ start, end, text: rewritten });
 		}
 		if (node.tagName === "link" && !protectStyleElements) {
-			const rel = attr("rel"), href = attr("href"), media = attr("media"), type = attr("type");
-			if (rel?.value.toLowerCase() !== "stylesheet" || !href || (type && type.value.trim().toLowerCase() !== "text/css") || node.attrs.some((entry) => !["rel", "href", "media", "type"].includes(entry.name))) continue;
+			const rel = attr("rel"), href = attr("href"), type = attr("type");
+			if (rel?.value.toLowerCase() !== "stylesheet" || !href || (type && type.value.trim().toLowerCase() !== "text/css") || node.attrs.some((entry) => !["rel", "href", "media", "type", "id", "class"].includes(entry.name) && !entry.name.startsWith("data-"))) continue;
+			const retained = node.attrs.filter((entry) => ["media", "id", "class"].includes(entry.name) || entry.name.startsWith("data-"));
+			if (retained.some((entry) => !location.attrs?.[entry.name])) continue;
 			const path = relative(file, normalizeUrl(href.value));
 			if (!path || failedSheets.has(path)) continue;
 			const sheet = await read(path, "css", Math.max(0, Math.min(remaining - 32, work)));
@@ -175,9 +177,11 @@ export async function embedArtboardAssets(
 			if (remaining < 0) { remaining = checkpoint; continue; }
 			const rewritten = await css(source, path!);
 			if (!rewritten.complete) { failedSheets.add(path); remaining = checkpoint; continue; }
-			const mediaLocation = location.attrs?.media;
-			const mediaText = media && mediaLocation ? " " + html.slice(mediaLocation.startOffset, mediaLocation.endOffset) : "";
-			edits.push({ start: location.startTag.startOffset, end: location.startTag.endOffset, text: `<style${mediaText}>${rewritten.text}</style>` });
+			const attributes = retained.map((entry) => {
+				const span = location.attrs![entry.name];
+				return " " + html.slice(span.startOffset, span.endOffset);
+			}).join("");
+			edits.push({ start: location.startTag.startOffset, end: location.startTag.endOffset, text: `<style${attributes}>${rewritten.text}</style>` });
 			continue;
 		}
 		if (node.tagName === "img") {
