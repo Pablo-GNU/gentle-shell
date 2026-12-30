@@ -13,7 +13,7 @@ export async function embedArtboardAssets(
 	externalInspector: string,
 ): Promise<string> {
 	let remaining = budget, work = budget;
-	let protectImages = false, protectStyleElements = false, protectStyleAttributes = false;
+	let protectImages = false, protectStyleElements = false, protectStyleAttributes = false, protectInlineScripts = false;
 	const failedSheets = new Set<string>();
 	function normalizeUrl(url: string): string {
 		let start = 0, end = url.length;
@@ -141,11 +141,14 @@ export async function embedArtboardAssets(
 			protectStyleElements ||= directives.has("style-src-elem") || directives.has("style-src") || directives.has("default-src");
 			protectStyleAttributes ||= directives.has("style-src-attr") || directives.has("style-src") || directives.has("default-src");
 			const sources = directives.get("script-src-elem") ?? directives.get("script-src") ?? directives.get("default-src");
-			if (sources && (!sources.includes("'unsafe-inline'") || sources.some((value) => /^'(?:nonce-|sha256-|sha384-|sha512-)/.test(value)))) inspector = externalInspector;
+			if (sources && (!sources.includes("'unsafe-inline'") || sources.some((value) => /^'(?:nonce-|sha256-|sha384-|sha512-)/.test(value)))) { inspector = externalInspector; protectInlineScripts = true; }
 		}
 	}
 	const edits: Array<{ start: number; end: number; text: string }> = [];
-	let inserted = false;
+	let inserted = false, listening = false;
+	// No page content or URL is interpolated into this listener. Delay early failures until
+	// load, when the parent has registered the frame; late async failures report immediately.
+	const scriptNotice = `<script>(()=>{let failed=false,loaded=false,sent=false;function report(){if(failed&&loaded&&!sent){sent=true;window.parent.postMessage({type:"gd:script-load-failed"},"*")}}window.addEventListener("error",e=>{const t=e.target;if(!t||t.localName!=="script")return;const s=(t.getAttribute("src")||"").trim().replace(/[\\t\\n\\r]/g,"");if(!s||/^(?:[a-z][a-z\\d+.-]*:|\\/\\/|#|\\?)/i.test(s))return;failed=true;report()},true);window.addEventListener("load",()=>{loaded=true;report()},{once:true})})()</script>`;
 	for (const node of nodes) {
 		const location = node.sourceCodeLocation;
 		if (node.namespaceURI !== "http://www.w3.org/1999/xhtml" || !location?.startTag) continue;
@@ -154,6 +157,14 @@ export async function embedArtboardAssets(
 			inserted = true;
 		}
 		const attr = (name: string) => node.attrs.find((entry) => entry.name === name);
+		if (!listening && !protectInlineScripts && node.tagName === "script" && attr("src")) {
+			const src = normalizeUrl(attr("src")!.value);
+			const cost = Buffer.byteLength(scriptNotice);
+			if (src && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#|\?)/i.test(src) && cost <= remaining && cost <= work) {
+				edits.push({ start: location.startTag.startOffset, end: location.startTag.startOffset, text: scriptNotice });
+				remaining -= cost; work -= cost; listening = true;
+			}
+		}
 		if (node.tagName === "style" && location.endTag && !protectStyleElements) {
 			const start = location.startTag.endOffset, end = location.endTag.startOffset;
 			const source = html.slice(start, end);

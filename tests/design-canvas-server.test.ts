@@ -140,6 +140,21 @@ test("every route needs the token and anything else is 404", async (t) => {
 	assert.equal((await rawRequest(port, `/${TOKEN}/`)).status, 200);
 });
 
+test("script failure listener is confined to iframe responses, not Download HTML fetches", async (t) => {
+	const { port, base, root } = await start(t);
+	const original = '<html><body><script src="tabs.js"></script></body></html>';
+	writeFileSync(join(root, "alpha", "scripts.html"), original);
+	const path = `${base}files/alpha/scripts.html`;
+	const frame = await rawRequest(port, path, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	const download = await rawRequest(port, path);
+	assert.equal(frame.status, 200);
+	assert.equal(download.status, 200);
+	assert.ok(frame.body.indexOf("gd:script-load-failed") < frame.body.indexOf('<script src="tabs.js">'));
+	assert.ok(frame.body.includes("gd:script-load-failed"));
+	assert.equal(download.body, original.replace('</body>', `<script src="${base}assets/inspector.js"></script></body>`));
+	assert.equal(frame.headers["content-security-policy"], download.headers["content-security-policy"]);
+});
+
 test("a foreign or missing Host header is rejected", async (t) => {
 	const { port, base } = await start(t);
 	assert.equal((await rawRequest(port, base, { host: `evil.example:${port}` })).status, 421);

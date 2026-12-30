@@ -7,8 +7,13 @@
 // pointer, measured) belongs to the token inspector (canvas-tokens.js), and gd:checks (the page's
 // accessibility checks) and gd:located (where the element of a check's ring is now) to canvas-checks.js.
 
+const TEXT = Object.freeze({
+	scriptLoadFailed: "A local script failed to load; this artboard may not work as expected.",
+});
+
 export function init(ctx) {
-	const { win, els, store, api, actions } = ctx;
+	const { win, els, store, api, actions, ui } = ctx;
+	const T = ctx.i18n.text("messages", TEXT);
 	const { state } = store;
 	const { isFiniteNumber } = api;
 
@@ -35,7 +40,9 @@ export function init(ctx) {
 		if (!surface || !event.data || typeof event.data !== "object") return;
 		const board = actions.ownerOf(surface);
 		const data = event.data;
-		if (data.type === "gd:pick") {
+		if (data.type === "gd:script-load-failed") {
+			ui.showToast(T.scriptLoadFailed, true);
+		} else if (data.type === "gd:pick") {
 			// The system board never takes comments, even if its page posts a pick.
 			if (!state.commenting || board.system || (state.focus && board !== state.focus)) return;
 			// A pick the page made before it heard of the frame's latest size (gd:size) belongs to a size the frame

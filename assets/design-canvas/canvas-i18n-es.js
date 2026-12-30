@@ -84,6 +84,9 @@ export const ES = Object.freeze({
 		noArtboards: "Este diseño aún no tiene propuestas.",
 		cannotList: (reason) => `No se pueden listar los diseños: ${reason}`,
 	},
+	messages: {
+		scriptLoadFailed: "No se pudo cargar un script local; es posible que esta propuesta no funcione como se espera.",
+	},
 	events: {
 		disconnected: "Recarga en vivo desconectada, reintentando…",
 	},
