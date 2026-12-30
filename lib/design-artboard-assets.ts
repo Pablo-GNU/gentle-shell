@@ -49,13 +49,20 @@ export async function embedArtboardAssets(
 	}
 	async function css(source: string, owner: string): Promise<{ text: string; complete: boolean }> {
 		let last = 0, out = "", complete = true;
-		let declarationStart = true, customProperty = false;
+		let declarationStart = true, customProperty = false, valueDepth = 0;
 		const stream = tokenizer({ css: source }, { onParseError: () => { complete = false; } });
 		while (true) {
 			const token = stream.nextToken();
 			if (token[0] === TokenType.EOF) break;
 			if (token[0] === TokenType.Whitespace || token[0] === TokenType.Comment) continue;
-			if (token[0] === TokenType.OpenCurly || token[0] === TokenType.CloseCurly || token[0] === TokenType.Semicolon) {
+			// Nested values such as if(...; else: ...) can contain declaration separators.
+			// Quoted url() consumes its closing parenthesis in the URL parser below.
+			if (customProperty && (token[0] === TokenType.OpenParen || token[0] === TokenType.OpenSquare || token[0] === TokenType.OpenCurly ||
+				(token[0] === TokenType.Function && token[4].value.toLowerCase() !== "url"))) {
+				valueDepth++;
+			} else if (valueDepth && (token[0] === TokenType.CloseParen || token[0] === TokenType.CloseSquare || token[0] === TokenType.CloseCurly)) {
+				valueDepth--;
+			} else if (!valueDepth && (token[0] === TokenType.OpenCurly || token[0] === TokenType.CloseCurly || token[0] === TokenType.Semicolon)) {
 				declarationStart = true;
 				customProperty = false;
 			} else if (declarationStart) {

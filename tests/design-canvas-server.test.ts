@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import fsPromises from "node:fs/promises";
@@ -460,6 +463,35 @@ test("foreign SVG and MathML remain untouched, including nested and self-closing
 	assert.ok(result.body.includes('<style>h1{color:red}</style>'));
 });
 
+test("Chrome requests the page-relative image after substituting a nested stylesheet variable", async (t) => {
+	const chrome = [process.env.CHROME_BIN, "/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find((path) => path && existsSync(path));
+	if (!chrome) return t.skip("Chrome unavailable (set CHROME_BIN)");
+	const { server, root, port, base } = await start(t, { initialSlug: "alpha" });
+	writeFileSync(join(root, "alpha", "sub", "theme.css"), ':root{--logo:url("logo.svg")}');
+	writeFileSync(join(root, "alpha", "01-hero.html"), '<link rel="stylesheet" href="sub/theme.css"><style>body{background-image:var(--logo)}</style><body>Hero</body>');
+	const home = scratch(t, "canvas-chrome-");
+	const requests = channel("http.server.request.start");
+	const image = Promise.withResolvers<string>();
+	const observe = (message: unknown) => {
+		const { request } = message as { request: import("node:http").IncomingMessage };
+		if (request.socket.localPort === port && request.headers["sec-fetch-dest"] === "image" && request.url?.endsWith("/logo.svg")) image.resolve(request.url);
+	};
+	requests.subscribe(observe);
+	t.after(() => { requests.unsubscribe(observe); });
+	// Observe the request itself: a live canvas need not finish rendering or close its event stream.
+	const browser = spawn(chrome, ["--headless", "--no-first-run", "--disable-background-networking", `--user-data-dir=${join(home, "profile")}`, server.url], {
+		env: { HOME: home, PATH: process.env.PATH }, stdio: "ignore", timeout: 15000, killSignal: "SIGKILL",
+	});
+	const exited = once(browser, "exit");
+	try {
+		const url = await Promise.race([image.promise, exited.then(() => assert.fail("Chrome exited before requesting the CSS image"))]);
+		assert.equal(url, `${base}files/alpha/logo.svg`);
+	} finally {
+		browser.kill();
+		await exited;
+	}
+});
+
 test("a page consuming a nested sheet's custom property keeps the original URL context", async (t) => {
 	const { port, base, root } = await start(t);
 	mkdirSync(join(root, "alpha", "theme"), { recursive: true });
@@ -472,7 +504,10 @@ test("a page consuming a nested sheet's custom property keeps the original URL c
 	assert.equal(frame.status, 200);
 	assert.ok(frame.body.includes(html));
 	assert.equal((await rawRequest(port, `${base}files/alpha/theme/theme.css`)).body, sheet);
-	assert.equal((await rawRequest(port, `${base}files/alpha/logo.svg`)).body, "<svg></svg>");
+	writeFileSync(join(root, "alpha", "theme", "theme.css"), ':root{--logo:if(style(--night:1):none;else:url(logo.svg))}');
+	const conditional = await rawRequest(port, page, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(conditional.status, 200);
+	assert.ok(conditional.body.includes(html));
 });
 
 test("CSS encodings, quoted spaces and HTML quote entities render local assets", async (t) => {
