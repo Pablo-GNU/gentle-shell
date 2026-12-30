@@ -1,4 +1,5 @@
 import { posix } from "node:path";
+import { tokenizer, TokenType } from "@csstools/css-tokenizer";
 import { parse, type DefaultTreeAdapterMap } from "parse5";
 
 /** Rewrite only local references; callers enforce containment, types and read budgets. */
@@ -47,42 +48,46 @@ export async function embedArtboardAssets(
 		return `data:${asset.type};base64,${asset.data.toString("base64")}${fragment}`;
 	}
 	async function css(source: string, owner: string): Promise<{ text: string; complete: boolean }> {
-		let i = 0, last = 0, out = "", complete = true;
-		while (i < source.length) {
-			if (source.startsWith("/*", i)) {
-				const end = source.indexOf("*/", i + 2);
-				if (end < 0) { complete = false; break; }
-				i = end + 2; continue;
+		let last = 0, out = "", complete = true;
+		const stream = tokenizer({ css: source }, { onParseError: () => { complete = false; } });
+		while (true) {
+			const token = stream.nextToken();
+			if (token[0] === TokenType.EOF) break;
+			if (token[0] === TokenType.AtKeyword && token[4].value.toLowerCase() === "import") complete = false;
+			if (token[0] === TokenType.Function && /^(?:-webkit-)?image-set$/i.test(token[4].value)) complete = false;
+			let url: string | undefined, end = token[3] + 1;
+			if (token[0] === TokenType.URL) url = token[4].value;
+			else if (token[0] === TokenType.Function && token[4].value.toLowerCase() === "url") {
+				let value = stream.nextToken();
+				while (value[0] === TokenType.Whitespace || value[0] === TokenType.Comment) value = stream.nextToken();
+				if (value[0] !== TokenType.String) { complete = false; continue; }
+				url = value[4].value;
+				let close = stream.nextToken();
+				while (close[0] === TokenType.Whitespace || close[0] === TokenType.Comment) close = stream.nextToken();
+				if (close[0] !== TokenType.CloseParen) { complete = false; continue; }
+				end = close[3] + 1;
 			}
-			if (source[i] === '"' || source[i] === "'") {
-				const quote = source[i++];
-				while (i < source.length && source[i] !== quote) { if (source[i] === "\\") i++; i++; }
-				if (i >= source.length) { complete = false; break; }
-				i++; continue;
+			if (url === undefined) continue;
+			const normalized = normalizeUrl(url);
+			const uri = await image(owner, normalized);
+			let replacement = uri;
+			if (!replacement && owner !== file && normalized && !/^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(normalized)) {
+				const path = relative(owner, normalized);
+				if (!path || protectImages || /%2f/i.test(normalized.split(/[?#]/, 1)[0])) { complete = false; continue; }
+				const rel = posix.relative(posix.dirname(file), path);
+				const suffix = normalized.slice(normalized.search(/[?#]/) < 0 ? normalized.length : normalized.search(/[?#]/));
+				replacement = rel.split("/").map((part) => part === ".." ? part : encodeURIComponent(part)).join("/") + suffix;
 			}
-			if (source[i] === "\\") complete = false;
-			if ((i === 0 || !/[-\w\\]/.test(source[i - 1])) && /^(?:-webkit-)?image-set\(/i.test(source.slice(i, i + 18))) complete = false;
-			if (source.slice(i, i + 7).toLowerCase() === "@import" && !/[\w-]/.test(source[i + 7] ?? "")) complete = false;
-			if (source.slice(i, i + 4).toLowerCase() !== "url(" || (i > 0 && /[-\w\\]/.test(source[i - 1]))) { i++; continue; }
-			const start = i; i += 4;
-			while (/\s/.test(source[i] ?? "")) i++;
-			const quote = source[i] === '"' || source[i] === "'" ? source[i++] : "";
-			const begin = i;
-			let escaped = false;
-			while (i < source.length && (quote ? source[i] !== quote : source[i] !== ")" && !/\s/.test(source[i]))) {
-				if (source[i] === "\\") { escaped = true; i++; }
-				i++;
+			if (!replacement) continue;
+			const safe = replacement.replace(/[\\'\n\r\f<>]/g, (char) => `\\${char.codePointAt(0)!.toString(16)} `);
+			const text = `url('${safe}')`;
+			if (!uri) {
+				const cost = Math.max(0, Buffer.byteLength(text) - Buffer.byteLength(source.slice(token[2], end)));
+				if (cost > remaining || cost > work) { complete = false; continue; }
+				remaining -= cost; work -= cost;
 			}
-			const url = source.slice(begin, i);
-			if (quote && source[i] === quote) i++;
-			else if (quote) { complete = false; break; }
-			while (/\s/.test(source[i] ?? "")) i++;
-			if (source[i] !== ")") { complete = false; continue; }
-			i++;
-			if (escaped) { complete = false; continue; }
-			const uri = await image(owner, url);
-			if (uri) { out += source.slice(last, start) + `url('${uri}')`; last = i; }
-			else if (!/^(?:[a-z][a-z\d+.-]*:|\/)/i.test(url)) complete = false;
+			out += source.slice(last, token[2]) + text;
+			last = end;
 		}
 		return { text: out + source.slice(last), complete };
 	}

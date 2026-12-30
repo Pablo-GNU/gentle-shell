@@ -304,7 +304,7 @@ test("frame embedding respects asset boundaries and preserves unrelated text", a
 	assert.match(String(response.headers["content-security-policy"]), /^sandbox allow-scripts;/);
 });
 
-test("frame stylesheets preserve media and keep links when relative resources cannot be embedded", async (t) => {
+test("frame stylesheets preserve media and rebase missing resources while retaining risky imports", async (t) => {
 	const { port, base, root } = await start(t);
 	mkdirSync(join(root, "alpha", "styles"));
 	writeFileSync(join(root, "alpha", "styles", "ok.css"), "p{background:url('../logo.svg')}");
@@ -318,11 +318,28 @@ test("frame stylesheets preserve media and keep links when relative resources ca
 	const frame = await rawRequest(port, `${base}files/alpha/media.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
 	assert.equal(frame.status, 200);
 	assert.ok(frame.body.includes('<style media="screen and (min-width: 20px)">p{background:url(\'data:image/svg+xml;base64,'));
-	assert.ok(frame.body.includes('<link rel="stylesheet" href="styles/missing.css">'));
+	assert.ok(frame.body.includes("<style>p{background:url('styles/logo.svg')}</style>"));
 	assert.ok(frame.body.includes('<link rel="stylesheet" href="styles/import.css">'));
 	assert.ok(frame.body.includes('<img src="outside-image.svg">'));
 	assert.ok(frame.body.includes("content:'$&amp;';background:url('data:image/svg+xml;base64,"));
 	assert.ok(!frame.body.includes(Buffer.from("<svg>SECRET</svg>").toString("base64")));
+});
+
+test("nested sheets embed available images and safely rebase unresolved references", async (t) => {
+	const { port, base, root } = await start(t);
+	mkdirSync(join(root, "alpha", "sub", "styles"));
+	writeFileSync(join(root, "alpha", "sub", "styles", "partial.css"), `.md\\:flex{background:url('../image.svg');mask:url("missing%20image.svg?q=1#part");filter:url(#blur);border-image:url("missing.svg?q='x<y") } @font-face{src:url('fonts/a.woff2?v=1#font')}`);
+	writeFileSync(join(root, "alpha", "sub", "image.svg"), "<svg/>");
+	writeFileSync(join(root, "alpha", "sub", "styles", "encoded.css"), 'p{background:url(missing%2Fimage.svg)}');
+	writeFileSync(join(root, "alpha", "sub", "partial.html"), '<link rel="stylesheet" href="styles/partial.css"><link rel="stylesheet" href="styles/encoded.css">');
+	const result = await rawRequest(port, `${base}files/alpha/sub/partial.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes(".md\\:flex{background:url('data:image/svg+xml;base64,PHN2Zy8+')"));
+	assert.ok(result.body.includes("url('styles/missing%20image.svg?q=1#part')"));
+	assert.ok(result.body.includes("url(#blur)"));
+	assert.ok(result.body.includes("url('styles/missing.svg?q=\\27 x\\3c y')"));
+	assert.ok(result.body.includes("url('styles/fonts/a.woff2?v=1#font')"));
+	assert.ok(result.body.includes('<link rel="stylesheet" href="styles/encoded.css">'));
 });
 
 test("frame scanning preserves raw text, unchanged style values and malformed quoted tags", async (t) => {
@@ -548,7 +565,7 @@ test("meta CSP preserves resource authorization and style hashes", async (t) => 
 test("failed stylesheet transformations consume work without repeating identical failures", async (t) => {
 	const { port, base, root } = await start(t);
 	writeFileSync(join(root, "alpha", "work.png"), Buffer.alloc(10 * 1024 * 1024));
-	for (const name of ["a", "b", "c"]) writeFileSync(join(root, "alpha", `${name}.css`), 'p{background:url(work.png),url(missing.png)}');
+	for (const name of ["a", "b", "c"]) writeFileSync(join(root, "alpha", `${name}.css`), 'p{background:url(work.png),url(missing.png)} @import "other.css";');
 	const link = (name: string) => `<link rel="stylesheet" href="${name}.css">`;
 	for (const [html, embeds] of [[link("a").repeat(3) + '<img src="work.png">', true], [["a", "b", "c"].map(link).join("") + '<img src="work.png">', false]] as const) {
 		writeFileSync(join(root, "alpha", "work.html"), html);
@@ -583,7 +600,7 @@ test("abandoned stylesheets return their output budget", async (t) => {
 	const { port, base, root } = await start(t);
 	writeFileSync(join(root, "alpha", "first.png"), Buffer.alloc(12 * 1024 * 1024));
 	writeFileSync(join(root, "alpha", "second.png"), Buffer.alloc(5 * 1024 * 1024));
-	writeFileSync(join(root, "alpha", "abandoned.css"), 'p{background:url(first.png),url(missing.png)}');
+	writeFileSync(join(root, "alpha", "abandoned.css"), 'p{background:url(first.png),url(missing.png)} @import "other.css";');
 	writeFileSync(join(root, "alpha", "rollback.html"), '<link rel="stylesheet" href="abandoned.css"><img src="second.png">');
 	const result = await rawRequest(port, `${base}files/alpha/rollback.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
 	assert.equal(result.status, 200);

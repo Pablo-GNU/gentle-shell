@@ -81,6 +81,7 @@
 		]
 	},
 	"dependencies": {
+		"@csstools/css-tokenizer": "4.0.3",
 		"@heyhuynhgiabuu/pi-pretty": "0.6.27",
 		"parse5": "8.1.1"
 	},
