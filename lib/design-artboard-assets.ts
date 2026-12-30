@@ -49,10 +49,19 @@ export async function embedArtboardAssets(
 	}
 	async function css(source: string, owner: string): Promise<{ text: string; complete: boolean }> {
 		let last = 0, out = "", complete = true;
+		let declarationStart = true, customProperty = false;
 		const stream = tokenizer({ css: source }, { onParseError: () => { complete = false; } });
 		while (true) {
 			const token = stream.nextToken();
 			if (token[0] === TokenType.EOF) break;
+			if (token[0] === TokenType.Whitespace || token[0] === TokenType.Comment) continue;
+			if (token[0] === TokenType.OpenCurly || token[0] === TokenType.CloseCurly || token[0] === TokenType.Semicolon) {
+				declarationStart = true;
+				customProperty = false;
+			} else if (declarationStart) {
+				customProperty = token[0] === TokenType.Ident && token[4].value.startsWith("--");
+				declarationStart = false;
+			}
 			if (token[0] === TokenType.AtKeyword && token[4].value.toLowerCase() === "import") complete = false;
 			if (token[0] === TokenType.Function && /^(?:-webkit-)?image-set$/i.test(token[4].value)) complete = false;
 			let url: string | undefined, end = token[3] + 1;
@@ -72,6 +81,8 @@ export async function embedArtboardAssets(
 			const uri = await image(owner, normalized);
 			let replacement = uri;
 			if (!replacement && owner !== file && normalized && !/^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(normalized)) {
+				// A var() consumer can live in another sheet. Keep the original URL context.
+				if (customProperty) { complete = false; continue; }
 				const path = relative(owner, normalized);
 				if (!path || protectImages || /%2f/i.test(normalized.split(/[?#]/, 1)[0])) { complete = false; continue; }
 				const rel = posix.relative(posix.dirname(file), path);

@@ -460,6 +460,21 @@ test("foreign SVG and MathML remain untouched, including nested and self-closing
 	assert.ok(result.body.includes('<style>h1{color:red}</style>'));
 });
 
+test("a page consuming a nested sheet's custom property keeps the original URL context", async (t) => {
+	const { port, base, root } = await start(t);
+	mkdirSync(join(root, "alpha", "theme"), { recursive: true });
+	const sheet = ':root{--logo: url("logo.svg")}';
+	writeFileSync(join(root, "alpha", "theme", "theme.css"), sheet);
+	const html = '<link rel="stylesheet" href="theme/theme.css"><style>body{background:var(--logo)}</style>';
+	writeFileSync(join(root, "alpha", "vars.html"), html);
+	const page = `${base}files/alpha/vars.html`;
+	const frame = await rawRequest(port, page, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(frame.status, 200);
+	assert.ok(frame.body.includes(html));
+	assert.equal((await rawRequest(port, `${base}files/alpha/theme/theme.css`)).body, sheet);
+	assert.equal((await rawRequest(port, `${base}files/alpha/logo.svg`)).body, "<svg></svg>");
+});
+
 test("CSS encodings, quoted spaces and HTML quote entities render local assets", async (t) => {
 	const { port, base, root } = await start(t);
 	writeFileSync(join(root, "alpha", "my icon.svg"), "<svg/>");
