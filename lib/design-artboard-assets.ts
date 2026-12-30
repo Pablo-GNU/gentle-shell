@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { tokenizer, TokenType } from "@csstools/css-tokenizer";
 import { parse, type DefaultTreeAdapterMap } from "parse5";
+import { parseSrcset, stringifySrcset } from "srcset";
 
 /** Rewrite only local references; callers enforce containment, types and read budgets. */
 export async function embedArtboardAssets(
@@ -188,6 +189,51 @@ export async function embedArtboardAssets(
 			const src = attr("src"), sourceLocation = location.attrs?.src;
 			const uri = src && sourceLocation ? await image(file, src.value) : undefined;
 			if (uri && sourceLocation) edits.push({ start: sourceLocation.startOffset, end: sourceLocation.endOffset, text: `src="${uri}"` });
+		}
+		const srcset = attr("srcset"), srcsetLocation = location.attrs?.srcset;
+		if (srcset && srcsetLocation && !protectImages && (node.tagName === "img" || (node.tagName === "source" && "tagName" in node.parentNode! && node.parentNode.tagName === "picture"))) {
+			try {
+				// srcset strips line breaks; HTML treats them as descriptor separators.
+				const candidates = parseSrcset(srcset.value.replace(/[\t\n\f\r]/g, " "), { strict: true });
+				if (candidates.some((candidate) => candidate.width !== undefined) && candidates.some((candidate) => candidate.width === undefined)) throw new Error("mixed srcset descriptors");
+				// The library is forgiving about unmatched input even in strict mode. Verify
+				// that every character belongs to a candidate before rewriting any of it.
+				let rest = srcset.value.trim();
+				for (let index = 0; index < candidates.length; index++) {
+					const candidate = candidates[index];
+					if (!rest.startsWith(candidate.url)) throw new Error("unparsed srcset");
+					rest = rest.slice(candidate.url.length);
+					const descriptor = candidate.width !== undefined ? "w" : candidate.density !== undefined ? "x" : "";
+					if (descriptor) {
+						const match = /^[\t\n\f\r ]+([^\t\n\f\r ,]+)/.exec(rest);
+						if (!match || !match[1].endsWith(descriptor) || Number(match[1].slice(0, -1)) !== (candidate.width ?? candidate.density)) throw new Error("unparsed descriptor");
+						rest = rest.slice(match[0].length);
+					}
+					const separator = index + 1 < candidates.length ? /^[\t\n\f\r ]*,[\t\n\f\r ]*/ : /^[\t\n\f\r ]*$/;
+					const match = separator.exec(rest);
+					if (!match) throw new Error("unparsed separator");
+					rest = rest.slice(match[0].length);
+				}
+				if (rest || candidates.length === 0) throw new Error("unparsed srcset");
+				const checkpoint = remaining;
+				let changed = false;
+				const rewritten = [];
+				for (const candidate of candidates) {
+					const uri = await image(file, candidate.url);
+					changed ||= Boolean(uri);
+					rewritten.push({ ...candidate, url: uri ?? candidate.url });
+				}
+				if (changed) {
+					const value = stringifySrcset(rewritten, { strict: true });
+					const safe = value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+					const cost = Math.max(0, Buffer.byteLength(safe) - Buffer.byteLength(value)) + 16 * candidates.length;
+					if (cost > remaining || cost > work) remaining = checkpoint;
+					else {
+						remaining -= cost; work -= cost;
+						edits.push({ start: srcsetLocation.startOffset, end: srcsetLocation.endOffset, text: `srcset="${safe}"` });
+					}
+				}
+			} catch { /* Leave malformed or unsupported srcset untouched. */ }
 		}
 		const style = attr("style"), styleLocation = location.attrs?.style;
 		if (style && styleLocation && !protectStyleAttributes) {

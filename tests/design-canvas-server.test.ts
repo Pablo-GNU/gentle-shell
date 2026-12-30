@@ -416,6 +416,56 @@ test("frame preserves safe stylesheet attributes and refuses unsafe attributes",
 	for (const link of unsafe) assert.ok(result.body.includes(link), link);
 });
 
+test("frame embeds img and picture srcset candidates without changing descriptors or unsafe inputs", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "small.svg"), "<svg>small</svg>");
+	writeFileSync(join(root, "alpha", "large.svg"), "<svg>large</svg>");
+	writeFileSync(join(root, "alpha", "a,b.svg"), "<svg>comma</svg>");
+	const html = `<img srcset="small.svg 1x, large.svg 2x, missing.svg 3x"><picture><source srcset='small.svg 100w, large.svg 200w'><img src="logo.svg"></picture><img srcset="data:image/png;base64,AAAA 1x, missing.svg 2x"><img srcset="a,b.svg 1x, missing&amp;name.svg 2x"><img srcset="small.svg 1x 2x"><img srcset="small.svg 100w, large.svg 2x">`;
+	writeFileSync(join(root, "alpha", "responsive.html"), html);
+	const result = await rawRequest(port, `${base}files/alpha/responsive.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	const small = `data:image/svg+xml;base64,${Buffer.from("<svg>small</svg>").toString("base64")}`;
+	const large = `data:image/svg+xml;base64,${Buffer.from("<svg>large</svg>").toString("base64")}`;
+	assert.ok(result.body.includes(`${small} 1x`));
+	assert.ok(result.body.includes(`${large} 2x`));
+	assert.ok(result.body.includes("missing.svg 3x"));
+	assert.ok(result.body.includes(`${small} 100w`));
+	assert.ok(result.body.includes(`${large} 200w`));
+	assert.ok(result.body.includes("data:image/png;base64,AAAA 1x"));
+	assert.ok(result.body.includes(`data:image/svg+xml;base64,${Buffer.from("<svg>comma</svg>").toString("base64")} 1x`));
+	assert.ok(result.body.includes("missing&amp;name.svg 2x"));
+	assert.ok(result.body.includes('<img srcset="small.svg 1x 2x">'));
+	assert.ok(result.body.includes('<img srcset="small.svg 100w, large.svg 2x">'));
+	const protectedHtml = `<html><head><meta http-equiv="Content-Security-Policy" content="img-src 'self'"></head><body>${html}</body></html>`;
+	writeFileSync(join(root, "alpha", "responsive-csp.html"), protectedHtml);
+	const protectedResult = await rawRequest(port, `${base}files/alpha/responsive-csp.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(protectedResult.status, 200);
+	assert.ok(protectedResult.body.includes(html));
+});
+
+test("frame accepts newline whitespace between srcset URLs and descriptors", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "a.png"), "A");
+	writeFileSync(join(root, "alpha", "b.png"), "B");
+	writeFileSync(join(root, "alpha", "multiline.html"), '<img srcset="a.png\n1x, b.png 2x">');
+	const result = await rawRequest(port, `${base}files/alpha/multiline.html`,
+		{ headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.ok(result.body.includes('srcset="data:image/png;base64,QQ== 1x, data:image/png;base64,Qg== 2x"'));
+});
+
+test("srcset copies share the image output budget", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "responsive-big.png"), Buffer.alloc(20 * 1024 * 1024));
+	writeFileSync(join(root, "alpha", "responsive-budget.html"), '<img srcset="responsive-big.png 1x, responsive-big.png 2x">');
+	const result = await rawRequest(port, `${base}files/alpha/responsive-budget.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(result.status, 200);
+	assert.equal((result.body.match(/data:image\/png;base64,/g) ?? []).length, 1);
+	assert.ok(result.body.includes("responsive-big.png 2x"));
+	assert.ok(Buffer.byteLength(result.body) <= 32 * 1024 * 1024);
+});
+
 test("optional asset I/O errors leave the frame available", async (t) => {
 	const { port, base, root } = await start(t);
 	writeFileSync(join(root, "alpha", "unreadable.svg"), "<svg/>");
