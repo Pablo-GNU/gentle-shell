@@ -71,9 +71,9 @@ export async function embedArtboardAssets(
 				customProperty = property.startsWith("--");
 				declarationStart = false;
 			}
-			// These values can consume a relative URL supplied by a different stylesheet.
-			if (owner !== file && token[0] === TokenType.Function && token[4].value.toLowerCase() === "var" &&
-				(customProperty || /^(?:(?:-webkit-)?(?:background(?:-image)?|mask(?:-image|-border(?:-source)?)?|filter|backdrop-filter)|list-style(?:-image)?|border-image(?:-source)?|content|cursor|clip-path|shape-outside|offset-path|fill|stroke|src)$/.test(property))) complete = false;
+			// A variable may supply a URL resolved relative to its consuming stylesheet.
+			if (posix.dirname(owner) !== posix.dirname(file) && token[0] === TokenType.Function && token[4].value.toLowerCase() === "var" &&
+				property !== "color" && property !== "background-color") complete = false;
 			if (token[0] === TokenType.AtKeyword && token[4].value.toLowerCase() === "import") complete = false;
 			if (token[0] === TokenType.Function && /^(?:-webkit-)?image-set$/i.test(token[4].value)) complete = false;
 			let url: string | undefined, end = token[3] + 1;

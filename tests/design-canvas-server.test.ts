@@ -518,6 +518,18 @@ test("a page consuming a nested sheet's custom property keeps the original URL c
 	const colors = await rawRequest(port, page, { headers: { "Sec-Fetch-Dest": "iframe" } });
 	assert.equal(colors.status, 200);
 	assert.ok(colors.body.includes('<style>.md\\:flex{color:var(--text);background-color:var(--bg)}</style>'));
+	const consumer = '.box{-webkit-mask-box-image-source:var(--logo);background-image:url(missing.svg)}';
+	writeFileSync(join(root, "alpha", "theme", "theme.css"), consumer);
+	writeFileSync(join(root, "alpha", "vars.html"), '<link rel="stylesheet" href="theme/theme.css"><style>:root{--logo:url(logo.svg)}</style>');
+	const nested = await rawRequest(port, page, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(nested.status, 200);
+	assert.ok(nested.body.includes('<link rel="stylesheet" href="theme/theme.css">'));
+	assert.equal((await rawRequest(port, `${base}files/alpha/theme/theme.css`)).body, consumer);
+	writeFileSync(join(root, "alpha", "same.css"), consumer);
+	writeFileSync(join(root, "alpha", "vars.html"), '<link rel="stylesheet" href="same.css"><style>:root{--logo:url(logo.svg)}</style>');
+	const same = await rawRequest(port, page, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(same.status, 200);
+	assert.ok(same.body.includes('<style>.box{-webkit-mask-box-image-source:var(--logo);background-image:url(\'missing.svg\')}</style>'));
 });
 
 test("CSS encodings, quoted spaces and HTML quote entities render local assets", async (t) => {
