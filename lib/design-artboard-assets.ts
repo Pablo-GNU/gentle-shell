@@ -49,7 +49,7 @@ export async function embedArtboardAssets(
 	}
 	async function css(source: string, owner: string): Promise<{ text: string; complete: boolean }> {
 		let last = 0, out = "", complete = true;
-		let declarationStart = true, customProperty = false, valueDepth = 0;
+		let declarationStart = true, customProperty = false, valueDepth = 0, property = "";
 		const stream = tokenizer({ css: source }, { onParseError: () => { complete = false; } });
 		while (true) {
 			const token = stream.nextToken();
@@ -65,10 +65,15 @@ export async function embedArtboardAssets(
 			} else if (!valueDepth && (token[0] === TokenType.OpenCurly || token[0] === TokenType.CloseCurly || token[0] === TokenType.Semicolon)) {
 				declarationStart = true;
 				customProperty = false;
+				property = "";
 			} else if (declarationStart) {
-				customProperty = token[0] === TokenType.Ident && token[4].value.startsWith("--");
+				property = token[0] === TokenType.Ident ? token[4].value.toLowerCase() : "";
+				customProperty = property.startsWith("--");
 				declarationStart = false;
 			}
+			// These values can consume a relative URL supplied by a different stylesheet.
+			if (owner !== file && token[0] === TokenType.Function && token[4].value.toLowerCase() === "var" &&
+				(customProperty || /^(?:(?:-webkit-)?(?:background(?:-image)?|mask(?:-image|-border(?:-source)?)?|filter|backdrop-filter)|list-style(?:-image)?|border-image(?:-source)?|content|cursor|clip-path|shape-outside|offset-path|fill|stroke|src)$/.test(property))) complete = false;
 			if (token[0] === TokenType.AtKeyword && token[4].value.toLowerCase() === "import") complete = false;
 			if (token[0] === TokenType.Function && /^(?:-webkit-)?image-set$/i.test(token[4].value)) complete = false;
 			let url: string | undefined, end = token[3] + 1;
@@ -85,11 +90,14 @@ export async function embedArtboardAssets(
 			}
 			if (url === undefined) continue;
 			const normalized = normalizeUrl(url);
+			// Relative custom-property URLs resolve at the consuming declaration, not here.
+			if (customProperty && normalized && !/^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(normalized)) {
+				if (owner !== file) complete = false;
+				continue;
+			}
 			const uri = await image(owner, normalized);
 			let replacement = uri;
 			if (!replacement && owner !== file && normalized && !/^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(normalized)) {
-				// A var() consumer can live in another sheet. Keep the original URL context.
-				if (customProperty) { complete = false; continue; }
 				const path = relative(owner, normalized);
 				if (!path || protectImages || /%2f/i.test(normalized.split(/[?#]/, 1)[0])) { complete = false; continue; }
 				const rel = posix.relative(posix.dirname(file), path);
