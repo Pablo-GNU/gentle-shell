@@ -416,6 +416,18 @@ test("frame inlines text/css links while preserving protected or non-CSS links",
 	assert.ok(result.body.includes(other));
 });
 
+test("only embedded images missing alt carry the filename for the inspector", async (t) => {
+	const { port, base, root } = await start(t);
+	writeFileSync(join(root, "alpha", "logo.svg"), "<svg/>");
+	const html = '<img src="logo.svg?v=2"><img alt="" src="logo.svg"><img src="missing.svg">';
+	writeFileSync(join(root, "alpha", "names.html"), html);
+	const frame = await rawRequest(port, `${base}files/alpha/names.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
+	assert.equal(frame.status, 200);
+	assert.ok(frame.body.includes('<img src="data:image/svg+xml;base64,PHN2Zy8+" data-gd-image-name="logo.svg">'));
+	assert.ok(frame.body.includes('<img alt="" src="data:image/svg+xml;base64,PHN2Zy8+">'));
+	assert.ok(frame.body.includes('<img src="missing.svg">'));
+});
+
 test("frame preserves safe stylesheet attributes and refuses unsafe attributes", async (t) => {
 	const { port, base, root } = await start(t);
 	const safe = `<link ID='theme&amp;main' class="night &quot;wide&quot;" data-label='a &quot;b&quot; &amp; c' data-empty media='screen and (min-width: 20px)' rel="stylesheet" href="styles.css">`;
@@ -622,7 +634,7 @@ test("CSS encodings, quoted spaces and HTML quote entities render local assets",
 	assert.equal(result.status, 200);
 	assert.ok(result.body.includes('<style>p{color:red}</style>'));
 	assert.ok(result.body.includes('<style>p{}</style>'));
-	assert.ok(result.body.includes('<img src="data:image/svg+xml;base64,PHN2Zy8+">'));
+	assert.ok(result.body.includes('<img src="data:image/svg+xml;base64,PHN2Zy8+" data-gd-image-name="my icon.svg">'));
 	assert.equal(result.body.split('data:image/svg+xml;base64,PHN2Zy8+').length - 1, 3);
 	assert.ok(result.body.includes(`style='background:url(&#39;data:image/svg+xml;base64,`));
 	assert.ok(result.body.includes(`style="content:'©';background:url('data:image/svg+xml;base64,`));
@@ -635,9 +647,9 @@ test("parser uses HTML integration points and decoded asset attributes", async (
 	writeFileSync(join(root, "alpha", "parser.html"), original);
 	const result = await rawRequest(port, `${base}files/alpha/parser.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
 	assert.equal(result.status, 200);
-	assert.ok(result.body.includes('<svg id=x/><foreignObject><img src="data:image/svg+xml;base64,PHN2Zy8+">'));
+	assert.ok(result.body.includes('<svg id=x/><foreignObject><img src="data:image/svg+xml;base64,PHN2Zy8+" data-gd-image-name="my&amp;icon.svg">'));
 	assert.ok(result.body.includes('<noscript/class=x><img src="logo.svg"></noscript>'));
-	assert.ok(result.body.includes('<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">'));
+	assert.ok(result.body.includes('<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" data-gd-image-name="logo.svg">'));
 });
 
 test("oversized rejected image does not consume later image read budget", async (t) => {
@@ -659,7 +671,7 @@ test("URL references normalize browser whitespace before containment and decodin
 	writeFileSync(join(root, "alpha", "urls.html"), html);
 	const result = await rawRequest(port, `${base}files/alpha/urls.html`, { headers: { "Sec-Fetch-Dest": "iframe" } });
 	assert.equal(result.status, 200);
-	const images = [...result.body.matchAll(/<img src="data:image\/svg\+xml;base64,([^"]+)">/g)].map((match) => Buffer.from(match[1], "base64"));
+	const images = [...result.body.matchAll(/<img src="data:image\/svg\+xml;base64,([^"]+)" data-gd-image-name="[^"]+">/g)].map((match) => Buffer.from(match[1], "base64"));
 	assert.deepEqual(images, ["<svg></svg>", "<svg></svg>", "<svg></svg>", "<svg>space</svg>", "<svg></svg>"].map((value) => Buffer.from(value)));
 	assert.ok(result.body.includes('<style>h1{color:red}</style>'));
 	assert.ok(result.body.includes(Buffer.from('<svg>space</svg>').toString('base64')));

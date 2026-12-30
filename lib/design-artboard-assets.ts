@@ -199,7 +199,20 @@ export async function embedArtboardAssets(
 		if (node.tagName === "img") {
 			const src = attr("src"), sourceLocation = location.attrs?.src;
 			const uri = src && sourceLocation ? await image(file, src.value) : undefined;
-			if (uri && sourceLocation) edits.push({ start: sourceLocation.startOffset, end: sourceLocation.endOffset, text: `src="${uri}"` });
+			if (uri && src && sourceLocation) {
+				let text = `src="${uri}"`;
+				if (!attr("alt") && !attr("data-gd-image-name")) {
+					const name = src.value.split(/[?#]/, 1)[0].split("/").pop() || "";
+					const metadata = ` data-gd-image-name="${name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;")}"`;
+					const cost = Buffer.byteLength(metadata);
+					if (cost <= remaining && cost <= work) {
+						remaining -= cost;
+						work -= cost;
+						text += metadata;
+					}
+				}
+				edits.push({ start: sourceLocation.startOffset, end: sourceLocation.endOffset, text });
+			}
 		}
 		const srcset = attr("srcset"), srcsetLocation = location.attrs?.srcset;
 		if (srcset && srcsetLocation && !protectImages && (node.tagName === "img" || (node.tagName === "source" && "tagName" in node.parentNode! && node.parentNode.tagName === "picture"))) {

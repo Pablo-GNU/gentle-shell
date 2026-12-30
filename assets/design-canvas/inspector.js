@@ -562,7 +562,9 @@
 			const role = element.getAttribute("role");
 			// Not rendered (display: none on it or an ancestor): no box at all. A rendered image not loaded yet has one, even 0 × 0.
 			if ((tag === "img" || (tag === "input" && type === "image")) && element.getClientRects().length > 0 && !element.hasAttribute("alt") && role !== "presentation" && role !== "none" && element.getAttribute("aria-hidden") !== "true") {
-				const source = (element.getAttribute("src") || "").split(/[?#]/)[0].split("/").pop();
+				const src = element.getAttribute("src") || "";
+				const name = tag === "img" && src.startsWith("data:image/") && element.getAttribute("data-gd-image-name");
+				const source = name || src.split(/[?#]/)[0].split("/").pop();
 				add("alt", "fail", "alt", { source: source ? clip(source, 60) : "" }, "Image without alt text", `${source ? clip(source, 60) : "The image"} has no alt attribute. Describe it, or use alt="" if it is decorative.`, element);
 			}
 
