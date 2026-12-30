@@ -309,6 +309,12 @@ test("Implement this in Spanish sends the same request and says it in Spanish", 
 	assert.equal($(canvas, "gd-toast").textContent, "Enviado: la sesión está implementando First ahora.");
 });
 
+test("a local script failure uses the chosen language", async () => {
+	const canvas = await loadLanguage({ stored: "es" });
+	canvas.message(canvas.boards[0].frame.contentWindow, { type: "gd:script-load-failed" });
+	assert.equal($(canvas, "gd-toast").textContent, "No se pudo cargar un script local; es posible que esta propuesta no funcione como se espera.");
+});
+
 test("a module's text view: Spanish per key with English fallback, nested keys, and session always English", () => {
 	const store = createStore();
 	const document = new FakeDocument();
@@ -347,7 +353,7 @@ function sameShape(english: Record<string, unknown>, spanish: Record<string, unk
 }
 
 test("ES has every key of each covered module's TEXT, with the same parameters, and nothing else, never session", () => {
-	assert.deepEqual(COVERED, ["boards", "checks", "comments", "compare", "events", "export", "focus", "handoffs", "layout", "minimap", "parts", "popover", "rail", "sizes", "theme", "tokens"], "every module that shows text has a TEXT block");
+	assert.deepEqual(COVERED, ["boards", "checks", "comments", "compare", "events", "export", "focus", "handoffs", "layout", "messages", "minimap", "parts", "popover", "rail", "sizes", "theme", "tokens"], "every module that shows text has a TEXT block");
 	assert.deepEqual(Object.keys(ES).filter((key) => key !== "html").sort(), [...COVERED].sort());
 	for (const module of COVERED) sameShape(englishText(module), ES[module as keyof typeof ES] as Record<string, unknown>, module);
 	assert.ok(!Object.hasOwn(ES, "session") && Object.values(ES).every((entry) => !Object.hasOwn(entry as object, "session")), "no session key");

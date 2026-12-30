@@ -793,6 +793,11 @@ test("the target check advises on interactive elements under 24 × 24 px and und
 	assert.deepEqual(report.checks.find((check) => check.id === "target"), { id: "target", label: "Target size", count: 0, advice: 7 });
 });
 
+test("the missing-alt check names the embedded file rather than its base64 data", () => {
+	const page = checkPage([{ tag: "img", attrs: { src: "data:image/svg+xml;base64,PHN2Zy8+", "data-gd-image-name": "logo.svg" } }]);
+	assert.equal(issuesOf(page.run(), "alt")[0].detail, 'logo.svg has no alt attribute. Describe it, or use alt="" if it is decorative.');
+});
+
 test("the alt check flags images without an alt attribute; alt=\"\", presentation and aria-hidden are fine", () => {
 	const page = checkPage([
 		{ tag: "img", attrs: { id: "bad", src: "/img/hero-photo.png?x=1" } },
